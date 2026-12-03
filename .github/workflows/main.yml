@@ -1,4 +1,4 @@
-name: Build Portable Windows EXE
+name: Build Installer Windows EXE
 
 on:
   workflow_dispatch:
@@ -104,7 +104,16 @@ jobs:
                 }
               ],
               win: {
-                target: [{ target: "portable", arch: ["x64"] }]
+                target: [{ target: "nsis", arch: ["x64"] }]
+              },
+              nsis: {
+                oneClick: true,
+                perMachine: false,
+                allowElevation: false,
+                allowToChangeInstallationDirectory: false,
+                createDesktopShortcut: true,
+                createStartMenuShortcut: true,
+                shortcutName: "ONDAS"
               }
             };
             fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2));
@@ -218,10 +227,10 @@ jobs:
           });
           EOF
 
-          npx electron-builder --win portable
+          npx electron-builder --win nsis
 
-      - name: Subir el EXE portable
+      - name: Subir el instalador EXE
         uses: actions/upload-artifact@v4
         with:
-          name: ONDAS-Portable-Windows
+          name: ONDAS-Installer-Windows
           path: electron-app/dist/*.exe
