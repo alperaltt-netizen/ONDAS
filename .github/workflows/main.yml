@@ -21,7 +21,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Corregir server.ts y compilar frontend
+      - name: Corregir server.ts, agregar persistencia local y compilar frontend
         run: |
           node -e '
             const fs = require("fs");
@@ -65,6 +65,145 @@ jobs:
               code = code.replace(
                 /else\s*\{[\s\S]*?app\.(?:get|use)\([\s\S]*?\}\s*\}/,
                 `else {\n    ${distBlock}\n  }`
+              );
+            }
+
+            if (!/\/api\/library\/stream/.test(code)) {
+              const libraryRoutes = `
+  const DATA_DIR =
+    process.env.ONDAS_DATA_DIR ||
+    path.join(process.env.APPDATA || process.cwd(), "ondas-player");
+  const LIBRARY_FILE = path.join(DATA_DIR, "library.json");
+  const AUDIO_EXTS = new Set([
+    ".mp3", ".m4a", ".m4b", ".flac", ".wav", ".ogg", ".opus", ".aac", ".wma", ".webm"
+  ]);
+
+  function readLibrary() {
+    try {
+      if (fs.existsSync(LIBRARY_FILE)) {
+        return JSON.parse(fs.readFileSync(LIBRARY_FILE, "utf8"));
+      }
+    } catch (e) {
+      console.error("Error leyendo library.json:", e);
+    }
+    return { folders: [], tracks: [], lastTrackId: null };
+  }
+
+  function writeLibrary(state) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(LIBRARY_FILE, JSON.stringify(state, null, 2), "utf8");
+  }
+
+  function scanAudioFiles(targetPath) {
+    const found = [];
+    if (!fs.existsSync(targetPath)) return found;
+    const stat = fs.statSync(targetPath);
+    if (stat.isFile()) {
+      if (AUDIO_EXTS.has(path.extname(targetPath).toLowerCase())) {
+        found.push(targetPath);
+      }
+      return found;
+    }
+    for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+      const full = path.join(targetPath, entry.name);
+      if (entry.isDirectory()) {
+        found.push(...scanAudioFiles(full));
+      } else if (entry.isFile() && AUDIO_EXTS.has(path.extname(entry.name).toLowerCase())) {
+        found.push(full);
+      }
+    }
+    return found;
+  }
+
+  app.get("/api/library", (_req, res) => {
+    const state = readLibrary();
+    state.tracks = (state.tracks || []).filter((t) => t.filePath && fs.existsSync(t.filePath));
+    writeLibrary(state);
+    res.json(state);
+  });
+
+  app.post("/api/library/add", (req, res) => {
+    const paths = Array.isArray(req.body?.paths) ? req.body.paths : [];
+    const state = readLibrary();
+    const byPath = new Map((state.tracks || []).map((t) => [t.filePath, t]));
+    state.folders = Array.isArray(state.folders) ? state.folders : [];
+
+    for (const p of paths) {
+      if (typeof p !== "string" || !fs.existsSync(p)) continue;
+      if (fs.statSync(p).isDirectory() && !state.folders.includes(p)) {
+        state.folders.push(p);
+      }
+      for (const file of scanAudioFiles(p)) {
+        if (!byPath.has(file)) {
+          const parsed = path.parse(file);
+          byPath.set(file, {
+            id: Buffer.from(file).toString("base64url"),
+            title: parsed.name,
+            artist: path.basename(parsed.dir),
+            filePath: file,
+            lastPosition: 0,
+            updatedAt: Date.now()
+          });
+        }
+      }
+    }
+
+    state.tracks = Array.from(byPath.values());
+    writeLibrary(state);
+    res.json(state);
+  });
+
+  app.post("/api/library/progress", (req, res) => {
+    const { trackId, position } = req.body ?? {};
+    if (typeof trackId !== "string" || typeof position !== "number") {
+      res.status(400).json({ error: "Datos inválidos" });
+      return;
+    }
+    const state = readLibrary();
+    const track = (state.tracks || []).find((t) => t.id === trackId);
+    if (track) {
+      track.lastPosition = position;
+      track.updatedAt = Date.now();
+      state.lastTrackId = trackId;
+      writeLibrary(state);
+    }
+    res.json({ ok: true });
+  });
+
+  app.get("/api/library/stream", (req, res) => {
+    const rawPath = typeof req.query.path === "string" ? req.query.path : "";
+    if (!rawPath || !fs.existsSync(rawPath)) {
+      res.status(404).send("Archivo no encontrado");
+      return;
+    }
+    const stat = fs.statSync(rawPath);
+    const fileSize = stat.size;
+    const range = req.headers.range;
+
+    if (range) {
+      const [startStr, endStr] = range.replace(/bytes=/, "").split("-");
+      const start = parseInt(startStr, 10);
+      const end = endStr ? parseInt(endStr, 10) : fileSize - 1;
+      res.writeHead(206, {
+        "Content-Range": \`bytes \${start}-\${end}/\${fileSize}\`,
+        "Accept-Ranges": "bytes",
+        "Content-Length": end - start + 1,
+        "Content-Type": "audio/mpeg"
+      });
+      fs.createReadStream(rawPath, { start, end }).pipe(res);
+    } else {
+      res.writeHead(200, {
+        "Content-Length": fileSize,
+        "Content-Type": "audio/mpeg"
+      });
+      fs.createReadStream(rawPath).pipe(res);
+    }
+  });
+`;
+
+              code = code.replace(
+                /if\s*\(\s*process\.env\.NODE_ENV\s*!==\s*"production"\s*\)/,
+                `${libraryRoutes}\n\n  if (process.env.NODE_ENV !== "production")`
               );
             }
 
@@ -119,8 +258,17 @@ jobs:
             fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2));
           '
 
+          cat << 'EOF' > preload.cjs
+          const { contextBridge, ipcRenderer } = require("electron");
+
+          contextBridge.exposeInMainWorld("electronAPI", {
+            openAudio: (mode) => ipcRenderer.invoke("dialog:openAudio", mode),
+            openExternal: (url) => ipcRenderer.invoke("shell:openExternal", url)
+          });
+          EOF
+
           cat << 'EOF' > electron-main.cjs
-          const { app, BrowserWindow, dialog } = require("electron");
+          const { app, BrowserWindow, dialog, ipcMain, shell } = require("electron");
           const { spawn } = require("child_process");
           const fs = require("fs");
           const path = require("path");
@@ -168,7 +316,8 @@ jobs:
                 ELECTRON_RUN_AS_NODE: "1",
                 HOST: "127.0.0.1",
                 PORT: port,
-                DIST_PATH: distDir
+                DIST_PATH: distDir,
+                ONDAS_DATA_DIR: app.getPath("userData")
               },
               stdio: ["ignore", out, out]
             });
@@ -202,6 +351,23 @@ jobs:
             });
           }
 
+          ipcMain.handle("dialog:openAudio", async (_event, mode) => {
+            const isFolder = mode === "folder";
+            const result = await dialog.showOpenDialog({
+              properties: isFolder ? ["openDirectory"] : ["openFile", "multiSelections"],
+              filters: isFolder
+                ? []
+                : [{ name: "Audio y Audiolibros", extensions: ["mp3", "m4a", "m4b", "flac", "wav", "ogg", "opus", "aac", "wma", "webm"] }]
+            });
+            return result.canceled ? [] : result.filePaths;
+          });
+
+          ipcMain.handle("shell:openExternal", async (_event, url) => {
+            if (typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"))) {
+              await shell.openExternal(url);
+            }
+          });
+
           app.whenReady().then(async () => {
             try {
               const port = await findFreePort();
@@ -212,7 +378,12 @@ jobs:
                 width: 1150,
                 height: 780,
                 autoHideMenuBar: true,
-                title: "ONDAS"
+                title: "ONDAS",
+                webPreferences: {
+                  preload: path.join(__dirname, "preload.cjs"),
+                  contextIsolation: true,
+                  nodeIntegration: false
+                }
               });
               win.loadURL(`http://127.0.0.1:${port}`);
             } catch (err) {
