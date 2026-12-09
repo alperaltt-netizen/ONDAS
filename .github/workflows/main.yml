@@ -22,10 +22,12 @@ jobs:
           node-version: 22
 
       - name: Corregir server.ts, agregar persistencia y Google OAuth, y compilar frontend
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
         run: |
           node << 'PATCHEOF'
           const fs = require("fs");
-          const path = require("path");
 
           let code = fs.readFileSync("server.ts", "utf8");
 
@@ -266,19 +268,20 @@ jobs:
 
           fs.writeFileSync("server.ts", code, "utf8");
 
-          // Inyectar bridge de persistencia y Google en la entrada del frontend si existe
           const entryCandidates = ["src/main.tsx", "src/main.jsx", "src/index.tsx", "src/index.jsx"];
           const entryFile = entryCandidates.find((f) => fs.existsSync(f));
           if (entryFile) {
             let entryCode = fs.readFileSync(entryFile, "utf8");
+            entryCode = entryCode.replace(/location\.reload\(\);?/g, "");
             if (!entryCode.includes("ONDAS_PERSISTENCE_BRIDGE")) {
               const bridgeCode = [
                 '\n// ONDAS_PERSISTENCE_BRIDGE',
                 'if (typeof window !== "undefined") {',
                 '  window.addEventListener("DOMContentLoaded", () => {',
                 '    fetch("/api/library").then((r) => r.json()).then((data) => {',
-                '      if (data && Array.isArray(data.tracks) && data.tracks.length > 0) {',
+                '      if (data && Array.isArray(data.tracks)) {',
                 '        try { localStorage.setItem("ondas_saved_library", JSON.stringify(data)); } catch (_) {}',
+                '        window.dispatchEvent(new CustomEvent("ondas:library-updated", { detail: data }));',
                 '      }',
                 '    }).catch(() => {});',
                 '  });',
@@ -290,14 +293,16 @@ jobs:
                 '    if (api && (txt.includes("carpeta") || txt.includes("folder"))) {',
                 '      const paths = await api.openAudio("folder");',
                 '      if (paths && paths.length > 0) {',
-                '        await fetch("/api/library/add", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ paths }) });',
-                '        location.reload();',
+                '        const r = await fetch("/api/library/add", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ paths }) });',
+                '        const data = await r.json().catch(() => null);',
+                '        if (data) window.dispatchEvent(new CustomEvent("ondas:library-updated", { detail: data }));',
                 '      }',
                 '    } else if (api && (txt.includes("archivos") || txt.includes("files") || txt.includes("subir"))) {',
                 '      const paths = await api.openAudio("files");',
                 '      if (paths && paths.length > 0) {',
-                '        await fetch("/api/library/add", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ paths }) });',
-                '        location.reload();',
+                '        const r = await fetch("/api/library/add", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ paths }) });',
+                '        const data = await r.json().catch(() => null);',
+                '        if (data) window.dispatchEvent(new CustomEvent("ondas:library-updated", { detail: data }));',
                 '      }',
                 '    } else if (txt.includes("google")) {',
                 '      const r = await fetch("/api/auth/google/url");',
@@ -423,7 +428,9 @@ jobs:
                 HOST: "127.0.0.1",
                 PORT: port,
                 DIST_PATH: distDir,
-                ONDAS_DATA_DIR: app.getPath("userData")
+                ONDAS_DATA_DIR: app.getPath("userData"),
+                GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID || "",
+                GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET || ""
               },
               stdio: ["ignore", out, out]
             });
