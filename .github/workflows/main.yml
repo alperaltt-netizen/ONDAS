@@ -21,366 +21,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: Parchear server.ts y persistencia de carpeta/progreso sin tocar la UI original
-        env:
-          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
-          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+      - name: Compilar
         run: |
-          node << 'PATCHEOF'
-          const fs = require("fs");
-
-          let code = fs.readFileSync("server.ts", "utf8");
-
-          code = code.replace(
-            /fetchWithTimeout\(\s*(`https:\/\/www\.amazon\.com\/s\?k=[^`]+`),\s*\n?\s*"User-Agent":/g,
-            'fetchWithTimeout($1,\n      {\n        headers: {\n          "User-Agent":'
-          );
-
-          if (!/import fs from "fs";/.test(code)) {
-            code = code.replace(
-              /import express from "express";/,
-              'import express from "express";\nimport fs from "fs";'
-            );
-          }
-
-          if (/function resolveDistPath\(\): string \{/.test(code)) {
-            code = code.replace(
-              /const candidates = \[/,
-              "const candidates = [\n    ...(process.env.DIST_PATH ? [process.env.DIST_PATH] : []),"
-            );
-          } else {
-            const distBlock = [
-              'const distCandidates = [',
-              '  ...(process.env.DIST_PATH ? [process.env.DIST_PATH] : []),',
-              '  path.resolve(__dirname, "dist"),',
-              '  path.resolve(__dirname, "../dist"),',
-              '  path.resolve(process.cwd(), "dist"),',
-              '  path.resolve(process.resourcesPath || "", "app/dist"),',
-              '  path.resolve(process.resourcesPath || "", "dist")',
-              '];',
-              'const distPath = distCandidates.find((p) => fs.existsSync(path.join(p, "index.html"))) || distCandidates[0];',
-              'console.log("Serving static frontend from:", distPath);',
-              'app.use(express.static(distPath));',
-              'app.use((_req, res) => {',
-              '  res.sendFile(path.join(distPath, "index.html"));',
-              '});'
-            ].join("\n    ");
-
-            code = code.replace(
-              /else\s*\{[\s\S]*?app\.(?:get|use)\([\s\S]*?\}\s*\}/,
-              "else {\n    " + distBlock + "\n  }"
-            );
-          }
-
-          code = code.replace(/\/\/ ONDAS_LOCAL_BACKEND_START[\s\S]*?\/\/ ONDAS_LOCAL_BACKEND_END\n?/g, "");
-
-          const backendBlock = [
-            '  // ONDAS_LOCAL_BACKEND_START',
-            '  const DATA_DIR =',
-            '    process.env.ONDAS_DATA_DIR ||',
-            '    path.join(process.env.APPDATA || process.cwd(), "ondas-player");',
-            '  const CONFIG_FILE = path.join(DATA_DIR, "config.json");',
-            '  const LIBRARY_FILE = path.join(DATA_DIR, "library.json");',
-            '  const GOOGLE_TOKEN_FILE = path.join(DATA_DIR, "google-auth.json");',
-            '  const AUDIO_EXTS = new Set([',
-            '    ".mp3", ".m4a", ".m4b", ".flac", ".wav", ".ogg", ".opus", ".aac", ".wma", ".webm"',
-            '  ]);',
-            '',
-            '  function readJsonSafe(filePath, fallback) {',
-            '    try {',
-            '      if (fs.existsSync(filePath)) {',
-            '        return JSON.parse(fs.readFileSync(filePath, "utf8"));',
-            '      }',
-            '    } catch (e) {',
-            '      console.error("Error leyendo JSON:", filePath, e);',
-            '    }',
-            '    return fallback;',
-            '  }',
-            '',
-            '  function writeJsonSafe(filePath, data) {',
-            '    fs.mkdirSync(DATA_DIR, { recursive: true });',
-            '    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");',
-            '  }',
-            '',
-            '  function scanAudioFiles(targetPath) {',
-            '    const found = [];',
-            '    if (!targetPath || !fs.existsSync(targetPath)) return found;',
-            '    const stat = fs.statSync(targetPath);',
-            '    if (stat.isFile()) {',
-            '      if (AUDIO_EXTS.has(path.extname(targetPath).toLowerCase())) found.push(targetPath);',
-            '      return found;',
-            '    }',
-            '    for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {',
-            '      const full = path.join(targetPath, entry.name);',
-            '      if (entry.isDirectory()) {',
-            '        found.push(...scanAudioFiles(full));',
-            '      } else if (entry.isFile() && AUDIO_EXTS.has(path.extname(entry.name).toLowerCase())) {',
-            '        found.push(full);',
-            '      }',
-            '    }',
-            '    return found.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));',
-            '  }',
-            '',
-            '  function buildLibraryFromConfig() {',
-            '    const config = readJsonSafe(CONFIG_FILE, { rootFolder: "" });',
-            '    const prev = readJsonSafe(LIBRARY_FILE, { tracks: [], lastTrackId: null });',
-            '    const prevByPath = new Map((prev.tracks || []).map((t) => [t.filePath, t]));',
-            '    const rootFolder = typeof config.rootFolder === "string" ? config.rootFolder : "";',
-            '    const files = rootFolder ? scanAudioFiles(rootFolder) : [];',
-            '',
-            '    const tracks = files.map((filePath) => {',
-            '      const parsed = path.parse(filePath);',
-            '      const id = Buffer.from(filePath).toString("base64url");',
-            '      const old = prevByPath.get(filePath);',
-            '      return {',
-            '        id,',
-            '        title: parsed.name,',
-            '        artist: path.basename(parsed.dir),',
-            '        filePath,',
-            '        duration: old?.duration || 0,',
-            '        lastPosition: old?.lastPosition || 0,',
-            '        updatedAt: old?.updatedAt || 0',
-            '      };',
-            '    });',
-            '',
-            '    const lastTrackId = tracks.some((t) => t.id === prev.lastTrackId)',
-            '      ? prev.lastTrackId',
-            '      : (tracks[0]?.id || null);',
-            '',
-            '    const state = { rootFolder, tracks, lastTrackId };',
-            '    writeJsonSafe(LIBRARY_FILE, state);',
-            '    return state;',
-            '  }',
-            '',
-            '  app.get("/api/config", (_req, res) => {',
-            '    const config = readJsonSafe(CONFIG_FILE, { rootFolder: "" });',
-            '    res.json({ ...config, dataDir: DATA_DIR });',
-            '  });',
-            '',
-            '  app.post("/api/config/folder", (req, res) => {',
-            '    const rootFolder = typeof req.body?.rootFolder === "string" ? req.body.rootFolder.trim() : "";',
-            '    if (!rootFolder || !fs.existsSync(rootFolder)) {',
-            '      res.status(400).json({ error: "La carpeta seleccionada no existe." });',
-            '      return;',
-            '    }',
-            '    writeJsonSafe(CONFIG_FILE, { rootFolder });',
-            '    const state = buildLibraryFromConfig();',
-            '    res.json(state);',
-            '  });',
-            '',
-            '  app.get("/api/library", (_req, res) => {',
-            '    const state = buildLibraryFromConfig();',
-            '    res.json(state);',
-            '  });',
-            '',
-            '  app.post("/api/library/progress", (req, res) => {',
-            '    const { trackId, position, duration } = req.body ?? {};',
-            '    if (typeof trackId !== "string" || typeof position !== "number") {',
-            '      res.status(400).json({ error: "Datos inválidos" });',
-            '      return;',
-            '    }',
-            '    const state = readJsonSafe(LIBRARY_FILE, { rootFolder: "", tracks: [], lastTrackId: null });',
-            '    const track = (state.tracks || []).find((t) => t.id === trackId);',
-            '    if (track) {',
-            '      track.lastPosition = Math.max(0, Math.floor(position));',
-            '      if (typeof duration === "number" && duration > 0) track.duration = Math.floor(duration);',
-            '      track.updatedAt = Date.now();',
-            '      state.lastTrackId = trackId;',
-            '      writeJsonSafe(LIBRARY_FILE, state);',
-            '    }',
-            '    res.json({ ok: true });',
-            '  });',
-            '',
-            '  app.get("/api/library/stream", (req, res) => {',
-            '    const rawPath = typeof req.query.path === "string" ? req.query.path : "";',
-            '    if (!rawPath || !fs.existsSync(rawPath)) {',
-            '      res.status(404).send("Archivo no encontrado");',
-            '      return;',
-            '    }',
-            '    const stat = fs.statSync(rawPath);',
-            '    const fileSize = stat.size;',
-            '    const ext = path.extname(rawPath).toLowerCase();',
-            '    const mimeMap = { ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".m4b": "audio/mp4", ".flac": "audio/flac", ".wav": "audio/wav", ".ogg": "audio/ogg", ".opus": "audio/opus", ".webm": "audio/webm" };',
-            '    const contentType = mimeMap[ext] || "application/octet-stream";',
-            '    const range = req.headers.range;',
-            '    if (range) {',
-            '      const [startStr, endStr] = range.replace(/bytes=/, "").split("-");',
-            '      const start = parseInt(startStr, 10);',
-            '      const end = endStr ? parseInt(endStr, 10) : fileSize - 1;',
-            '      res.writeHead(206, {',
-            '        "Content-Range": "bytes " + start + "-" + end + "/" + fileSize,',
-            '        "Accept-Ranges": "bytes",',
-            '        "Content-Length": end - start + 1,',
-            '        "Content-Type": contentType',
-            '      });',
-            '      fs.createReadStream(rawPath, { start, end }).pipe(res);',
-            '    } else {',
-            '      res.writeHead(200, { "Content-Length": fileSize, "Content-Type": contentType });',
-            '      fs.createReadStream(rawPath).pipe(res);',
-            '    }',
-            '  });',
-            '',
-            '  app.get("/api/auth/google/status", (_req, res) => {',
-            '    res.json({ connected: fs.existsSync(GOOGLE_TOKEN_FILE), hasClientId: Boolean(process.env.GOOGLE_CLIENT_ID) });',
-            '  });',
-            '',
-            '  app.get("/api/auth/google/url", (req, res) => {',
-            '    const clientId = process.env.GOOGLE_CLIENT_ID || "";',
-            '    if (!clientId) {',
-            '      res.status(400).json({ error: "Falta configurar GOOGLE_CLIENT_ID en el entorno." });',
-            '      return;',
-            '    }',
-            '    const hostHeader = req.headers.host || ("127.0.0.1:" + PORT);',
-            '    const redirectUri = "http://" + hostHeader + "/api/auth/google/callback";',
-            '    const params = new URLSearchParams({',
-            '      client_id: clientId,',
-            '      redirect_uri: redirectUri,',
-            '      response_type: "code",',
-            '      access_type: "offline",',
-            '      prompt: "consent",',
-            '      scope: "openid email profile https://www.googleapis.com/auth/drive.readonly"',
-            '    });',
-            '    res.json({ url: "https://accounts.google.com/o/oauth2/v2/auth?" + params.toString() });',
-            '  });',
-            '',
-            '  app.get("/api/auth/google/callback", async (req, res) => {',
-            '    const code = typeof req.query.code === "string" ? req.query.code : "";',
-            '    if (!code) {',
-            '      res.status(400).send("Código de autorización no recibido.");',
-            '      return;',
-            '    }',
-            '    try {',
-            '      const hostHeader = req.headers.host || ("127.0.0.1:" + PORT);',
-            '      const redirectUri = "http://" + hostHeader + "/api/auth/google/callback";',
-            '      const body = new URLSearchParams({',
-            '        code,',
-            '        client_id: process.env.GOOGLE_CLIENT_ID || "",',
-            '        client_secret: process.env.GOOGLE_CLIENT_SECRET || "",',
-            '        redirect_uri: redirectUri,',
-            '        grant_type: "authorization_code"',
-            '      });',
-            '      const tokenRes = await fetch("https://oauth2.googleapis.com/token", {',
-            '        method: "POST",',
-            '        headers: { "Content-Type": "application/x-www-form-urlencoded" },',
-            '        body',
-            '      });',
-            '      const tokenData = await tokenRes.json();',
-            '      writeJsonSafe(GOOGLE_TOKEN_FILE, tokenData);',
-            '      res.send("<h2>Cuenta de Google conectada a ONDAS</h2><p>Ya puedes cerrar esta pestaña y volver a ONDAS.</p>");',
-            '    } catch (e) {',
-            '      res.status(500).send("Error intercambiando token de Google.");',
-            '    }',
-            '  });',
-            '  // ONDAS_LOCAL_BACKEND_END'
-          ].join("\n");
-
-          code = code.replace(
-            /if\s*\(\s*process\.env\.NODE_ENV\s*!==\s*"production"\s*\)/,
-            backendBlock + '\n\n  if (process.env.NODE_ENV !== "production")'
-          );
-
-          fs.writeFileSync("server.ts", code, "utf8");
-
-          const entryCandidates = ["src/main.tsx", "src/main.jsx", "src/index.tsx", "src/index.jsx"];
-          const entryFile = entryCandidates.find((f) => fs.existsSync(f));
-          if (entryFile) {
-            let entryCode = fs.readFileSync(entryFile, "utf8");
-            entryCode = entryCode.replace(/\/\/ ONDAS_FOLDER_SHELL_START[\s\S]*?\/\/ ONDAS_FOLDER_SHELL_END\n?/g, "");
-
-            const syncBlock = [
-              '// ONDAS_FOLDER_SHELL_START',
-              'if (typeof window !== "undefined") {',
-              '  let currentState = { rootFolder: "", tracks: [], lastTrackId: null };',
-              '  let lastSavedSec = -1;',
-              '',
-              '  const syncStorage = (state) => {',
-              '    try {',
-              '      const mapped = (state.tracks || []).map((t) => ({',
-              '        id: t.id,',
-              '        title: t.title,',
-              '        artist: t.artist || "Local",',
-              '        filePath: t.filePath,',
-              '        url: "/api/library/stream?path=" + encodeURIComponent(t.filePath),',
-              '        duration: t.duration || 0,',
-              '        lastPosition: t.lastPosition || 0,',
-              '        progress: t.lastPosition || 0',
-              '      }));',
-              '      localStorage.setItem("ondas_library", JSON.stringify(mapped));',
-              '      localStorage.setItem("ondas_last_track_id", state.lastTrackId || "");',
-              '      window.__ONDAS_SAVED_LIBRARY__ = { ...state, tracks: mapped };',
-              '      window.ondasLibrary = {',
-              '        getState: () => currentState,',
-              '        setFolder: async (rootFolder) => {',
-              '          const r = await fetch("/api/config/folder", {',
-              '            method: "POST",',
-              '            headers: { "Content-Type": "application/json" },',
-              '            body: JSON.stringify({ rootFolder })',
-              '          });',
-              '          const data = await r.json();',
-              '          if (data?.tracks) { currentState = data; syncStorage(data); }',
-              '          return data;',
-              '        },',
-              '        saveProgress: (trackId, position, duration = 0) => {',
-              '          if (!trackId) return;',
-              '          const pos = Math.max(0, Math.floor(Number(position) || 0));',
-              '          const dur = Math.max(0, Math.floor(Number(duration) || 0));',
-              '          const t = currentState.tracks.find((x) => x.id === trackId);',
-              '          if (t) { t.lastPosition = pos; if (dur > 0) t.duration = dur; }',
-              '          currentState.lastTrackId = trackId;',
-              '          syncStorage(currentState);',
-              '          fetch("/api/library/progress", {',
-              '            method: "POST",',
-              '            headers: { "Content-Type": "application/json" },',
-              '            body: JSON.stringify({ trackId, position: pos, duration: dur })',
-              '          }).catch(() => {});',
-              '        }',
-              '      };',
-              '      window.dispatchEvent(new CustomEvent("ondas:library-updated", { detail: { ...state, tracks: mapped } }));',
-              '    } catch (_) {}',
-              '  };',
-              '',
-              '  const bindNativeAudioProgress = () => {',
-              '    const audioEl = document.querySelector("audio");',
-              '    if (!audioEl || audioEl.__ondasNativeBound) return;',
-              '    audioEl.__ondasNativeBound = true;',
-              '    const persist = () => {',
-              '      const id = currentState.lastTrackId || (currentState.tracks[0] && currentState.tracks[0].id);',
-              '      if (!id) return;',
-              '      const sec = Math.floor(audioEl.currentTime || 0);',
-              '      const dur = Number.isFinite(audioEl.duration) ? Math.floor(audioEl.duration) : 0;',
-              '      if (sec > 0 && Math.abs(sec - lastSavedSec) >= 5) {',
-              '        lastSavedSec = sec;',
-              '        window.ondasLibrary && window.ondasLibrary.saveProgress(id, sec, dur);',
-              '      }',
-              '    };',
-              '    audioEl.addEventListener("timeupdate", persist);',
-              '    audioEl.addEventListener("pause", () => {',
-              '      const id = currentState.lastTrackId || (currentState.tracks[0] && currentState.tracks[0].id);',
-              '      if (!id) return;',
-              '      const sec = Math.floor(audioEl.currentTime || 0);',
-              '      const dur = Number.isFinite(audioEl.duration) ? Math.floor(audioEl.duration) : 0;',
-              '      window.ondasLibrary && window.ondasLibrary.saveProgress(id, sec, dur);',
-              '    });',
-              '  };',
-              '',
-              '  window.addEventListener("DOMContentLoaded", async () => {',
-              '    try {',
-              '      const r = await fetch("/api/library");',
-              '      const data = await r.json();',
-              '      if (data && Array.isArray(data.tracks)) {',
-              '        currentState = data;',
-              '        syncStorage(data);',
-              '      }',
-              '    } catch (_) {}',
-              '    setInterval(bindNativeAudioProgress, 1500);',
-              '  });',
-              '}',
-              '// ONDAS_FOLDER_SHELL_END'
-            ].join("\n");
-
-            fs.writeFileSync(entryFile, entryCode + "\n" + syncBlock + "\n", "utf8");
-          }
-          PATCHEOF
           npm install --legacy-peer-deps
           npm run build
 
@@ -407,16 +49,8 @@ jobs:
             productName: "ONDAS",
             asar: false,
             files: ["**/*", "!dist/**"],
-            extraResources: [
-              {
-                from: "../dist",
-                to: "dist",
-                filter: ["**/*"]
-              }
-            ],
-            win: {
-              target: [{ target: "nsis", arch: ["x64"] }]
-            },
+            extraResources: [{ from: "../dist", to: "dist", filter: ["**/*"] }],
+            win: { target: [{ target: "nsis", arch: ["x64"] }] },
             nsis: {
               oneClick: true,
               perMachine: false,
@@ -445,53 +79,44 @@ jobs:
           const fs = require("fs");
           const path = require("path");
           const http = require("http");
-          const net = require("net");
+
+          // Puerto FIJO: si cambia, la app pierde la biblioteca y el progreso guardados
+          const PORT = "47831";
 
           let serverProcess;
+          let win;
+
+          // Solo una copia abierta a la vez
+          if (!app.requestSingleInstanceLock()) app.exit(0);
+          app.on("second-instance", () => {
+            if (!win) return;
+            if (win.isMinimized()) win.restore();
+            win.focus();
+          });
 
           function getLogPath() {
             return path.join(app.getPath("userData"), "server.log");
           }
 
-          function findFreePort() {
-            return new Promise((resolve, reject) => {
-              const srv = net.createServer();
-              srv.unref();
-              srv.on("error", reject);
-              srv.listen(0, "127.0.0.1", () => {
-                const addr = srv.address();
-                const port = typeof addr === "object" && addr ? addr.port : 3000;
-                srv.close(() => resolve(String(port)));
-              });
-            });
-          }
-
           function resolveFrontendDist() {
             const resDist = path.join(process.resourcesPath || "", "dist");
-            if (fs.existsSync(path.join(resDist, "index.html"))) {
-              return resDist;
-            }
+            if (fs.existsSync(path.join(resDist, "index.html"))) return resDist;
             return path.join(__dirname, "dist");
           }
 
-          function startBackend(port) {
+          function startBackend() {
             const logPath = getLogPath();
             const out = fs.openSync(logPath, "a");
-            const serverScript = path.join(__dirname, "server-bundle.mjs");
-            const distDir = resolveFrontendDist();
 
-            serverProcess = spawn(process.execPath, [serverScript], {
+            serverProcess = spawn(process.execPath, [path.join(__dirname, "server-bundle.mjs")], {
               cwd: __dirname,
               env: {
                 ...process.env,
                 NODE_ENV: "production",
                 ELECTRON_RUN_AS_NODE: "1",
                 HOST: "127.0.0.1",
-                PORT: port,
-                DIST_PATH: distDir,
-                ONDAS_DATA_DIR: app.getPath("userData"),
-                GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID || "",
-                GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET || ""
+                PORT,
+                DIST_PATH: resolveFrontendDist()
               },
               stdio: ["ignore", out, out]
             });
@@ -511,12 +136,7 @@ jobs:
                   resolve();
                 }).on("error", () => {
                   if (count <= 0) {
-                    let tail = "";
-                    try {
-                      const content = fs.readFileSync(getLogPath(), "utf8");
-                      tail = content.slice(-800);
-                    } catch (_) {}
-                    return reject(new Error(`Tiempo de espera agotado en ${url}\n\nÚltimo log:\n${tail || "(vacío)"}`));
+                    return reject(new Error(`Tiempo de espera agotado en ${url}\nRevisa: ${getLogPath()}`));
                   }
                   setTimeout(() => check(count - 1), 300);
                 });
@@ -544,11 +164,11 @@ jobs:
 
           app.whenReady().then(async () => {
             try {
-              const port = await findFreePort();
-              startBackend(port);
-              await waitForServer(`http://127.0.0.1:${port}`);
+              const url = `http://127.0.0.1:${PORT}`;
+              startBackend();
+              await waitForServer(url);
 
-              const win = new BrowserWindow({
+              win = new BrowserWindow({
                 width: 1150,
                 height: 780,
                 autoHideMenuBar: true,
@@ -559,16 +179,14 @@ jobs:
                   nodeIntegration: false
                 }
               });
-              win.loadURL(`http://127.0.0.1:${port}`);
+              win.loadURL(url);
             } catch (err) {
               dialog.showErrorBox("Error al iniciar ONDAS", err.message || String(err));
             }
           });
 
           app.on("will-quit", () => {
-            if (serverProcess) {
-              serverProcess.kill();
-            }
+            if (serverProcess) serverProcess.kill();
           });
           EOF
 
